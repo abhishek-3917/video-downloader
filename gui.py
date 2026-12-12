@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QCheckBox, QFrame, QAbstractItemView, QButtonGroup,
     QStackedWidget
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF, QSettings
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QLinearGradient, QPainterPath
 
 import core_downloader
@@ -257,7 +257,9 @@ class MainWindow(QMainWindow):
         self.platform_info: dict[str, dict | None] = {"youtube": None, "pinterest": None}
         self.info_workers: dict[str, InfoWorker | None] = {"youtube": None, "pinterest": None}
         self.sections: dict[str, dict] = {}
-        self.download_dir = core_downloader.DEFAULT_DOWNLOAD_DIR
+        self.settings = QSettings("VideoDownloader", "VideoDownloader")
+        saved_dir = (self.settings.value("download_dir", "", type=str) or "").strip()
+        self.download_dir = os.path.normpath(saved_dir) if saved_dir else core_downloader.DEFAULT_DOWNLOAD_DIR
         self.tasks: dict[str, core_downloader.DownloadTask] = {}
         self.task_order: list[str] = []
         self.workers: dict[str, DownloadWorker] = {}
@@ -500,6 +502,7 @@ class MainWindow(QMainWindow):
         ts_lay.addWidget(hdr)
 
         self.dir_input = QLineEdit(self.download_dir)
+        self.dir_input.editingFinished.connect(self._on_download_dir_edited)
         self._add_setting_row(ts_lay, "Download Folder:", self.dir_input, self._make_button("Browse...", self.browse_folder, "secondaryBtn"))
 
         default_cookie = core_downloader.DEFAULT_COOKIE_FILE if os.path.exists(core_downloader.DEFAULT_COOKIE_FILE) else ""
@@ -658,7 +661,21 @@ class MainWindow(QMainWindow):
             pill.style().polish(pill)
 
     def _active_download_dir(self) -> str:
-        return self.dir_input.text().strip() or self.download_dir
+        if folder := self.dir_input.text().strip():
+            return os.path.normpath(folder)
+        return self.download_dir
+
+    def _save_download_dir(self, folder: str):
+        norm = os.path.normpath(folder)
+        self.download_dir = norm
+        self.settings.setValue("download_dir", norm)
+        self.settings.sync()
+
+    def _on_download_dir_edited(self):
+        if folder := self.dir_input.text().strip():
+            self._save_download_dir(folder)
+        else:
+            self.dir_input.setText(self.download_dir)
 
     def _selected_browser(self) -> str | None:
         b = self.browser_combo.currentText().lower()
@@ -673,9 +690,12 @@ class MainWindow(QMainWindow):
             self.fetch_info(platform)
 
     def browse_folder(self):
-        if folder := QFileDialog.getExistingDirectory(self, "Select Download Folder", self._active_download_dir()):
-            self.download_dir = folder
-            self.dir_input.setText(folder)
+        start_dir = self._active_download_dir()
+        if not os.path.isdir(start_dir):
+            start_dir = core_downloader.APP_DIR
+        if folder := QFileDialog.getExistingDirectory(self, "Select Download Folder", start_dir):
+            self._save_download_dir(folder)
+            self.dir_input.setText(self.download_dir)
 
     def browse_cookies(self):
         if file := QFileDialog.getOpenFileName(self, "Select cookies.txt", "", "Text Files (*.txt);;All Files (*)")[0]:
@@ -1177,18 +1197,21 @@ class MainWindow(QMainWindow):
             os.startfile(os.path.normpath(f))
 
     def open_download_folder(self):
-        dl_dir = self._active_download_dir()
-        for tid in self.task_order:
-            t = self.tasks[tid]
-            if t.status == "finished" and t.filepath:
-                f = core_downloader.resolve_filepath(t.filepath, t.options.get("download_dir") or dl_dir)
-                if f and os.path.isfile(f) and sys.platform == "win32":
-                    subprocess.Popen(["explorer.exe", f"/select,{os.path.normpath(f)}"])
-                    return
-        if os.path.exists(dl_dir) and sys.platform == "win32":
-            os.startfile(os.path.normpath(dl_dir))
+        dl_dir = os.path.normpath(self._active_download_dir())
+        try:
+            os.makedirs(dl_dir, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(dl_dir)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", dl_dir])
+            else:
+                subprocess.Popen(["xdg-open", dl_dir])
+        except Exception as e:
+            QMessageBox.warning(self, "Open Folder Failed", f"Could not open download folder:\n{dl_dir}\n\n{e}")
 
     def closeEvent(self, event):
+        if folder := self.dir_input.text().strip():
+            self._save_download_dir(folder)
         for task in self.tasks.values():
             if task.status in ("downloading", "queued"):
                 task.cancel()

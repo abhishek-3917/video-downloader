@@ -49,6 +49,9 @@ QPushButton#sectionTab:checked { background-color: #213438; color: #58a4b0; bord
 QPushButton#pinterestTab { background-color: #23262e; color: #a9bcd0; font-weight: 700; border: 1px solid #373f51; border-radius: 9px; padding: 8px 20px; font-size: 13px; }
 QPushButton#pinterestTab:hover { background-color: #2c313d; color: #d8dbe2; border-color: #49546b; }
 QPushButton#pinterestTab:checked { background-color: #3a2328; color: #f08a94; border: 1px solid #e07a84; }
+QPushButton#instagramTab { background-color: #23262e; color: #a9bcd0; font-weight: 700; border: 1px solid #373f51; border-radius: 9px; padding: 8px 20px; font-size: 13px; }
+QPushButton#instagramTab:hover { background-color: #2c313d; color: #d8dbe2; border-color: #49546b; }
+QPushButton#instagramTab:checked { background-color: #34233b; color: #e293f2; border: 1px solid #c96fe0; }
 QWidget#tableCell, QWidget#transparentBox { background: transparent; }
 QTableWidget { background-color: #1b1b1e; alternate-background-color: #21242b; border: 1px solid #373f51; border-radius: 8px; gridline-color: transparent; outline: none; color: #d8dbe2; }
 QTableWidget::item { padding: 6px 10px; border-bottom: 1px solid #2b303c; }
@@ -145,14 +148,29 @@ PLATFORM_CONFIGS = {
     },
     "pinterest": {
         "label": "Pinterest",
-        "placeholder": "Paste Pinterest pin or short link (e.g. https://www.pinterest.com/pin/... or https://pin.it/...)",
+        "placeholder": "Paste Pinterest pin, carousel, or short link (e.g. https://www.pinterest.com/pin/... or https://pin.it/...)",
         "inspect_text": "Inspect Pin",
         "meta_header": "PINTEREST PIN METADATA",
-        "empty_title": "Paste a Pinterest pin link above to inspect available video qualities and pin images.",
+        "empty_title": "Paste a Pinterest pin or carousel link above to inspect video qualities, pin images, and carousel slides.",
         "quick_primary": "Queue Best Video",
         "quick_secondary": "Download Pin Image",
+        "quick_carousel": "Download Carousel (All)",
         "video_tab": "Pin Media (Video && Image)",
+        "carousel_tab": "Carousel Slides",
         "audio_tab": "Audio Formats (Video Pins)",
+    },
+    "instagram": {
+        "label": "Instagram",
+        "placeholder": "Paste Instagram reel, post, or carousel URL (e.g. https://www.instagram.com/reel/... or /p/...)",
+        "inspect_text": "Inspect Post",
+        "meta_header": "INSTAGRAM MEDIA METADATA",
+        "empty_title": "Paste an Instagram reel, post, or carousel link above to inspect videos, photos, and slides.",
+        "quick_primary": "Queue Best Video",
+        "quick_secondary": "Download Post Image",
+        "quick_carousel": "Download Carousel (All)",
+        "video_tab": "Post / Reel Media (Video && Image)",
+        "carousel_tab": "Carousel Slides",
+        "audio_tab": "Audio Formats (Reels / Video)",
     },
 }
 
@@ -254,8 +272,8 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(900, 740)
         self.setStyleSheet(DARK_STYLESHEET)
 
-        self.platform_info: dict[str, dict | None] = {"youtube": None, "pinterest": None}
-        self.info_workers: dict[str, InfoWorker | None] = {"youtube": None, "pinterest": None}
+        self.platform_info: dict[str, dict | None] = {"youtube": None, "pinterest": None, "instagram": None}
+        self.info_workers: dict[str, InfoWorker | None] = {"youtube": None, "pinterest": None, "instagram": None}
         self.sections: dict[str, dict] = {}
         self.settings = QSettings("VideoDownloader", "VideoDownloader")
         saved_dir = (self.settings.value("download_dir", "", type=str) or "").strip()
@@ -365,6 +383,7 @@ class MainWindow(QMainWindow):
         sub_lbl = QLabel("Waiting for URL...")
         sub_lbl.setStyleSheet("color: #a9bcd0; font-size: 12px; background: transparent;")
 
+        is_social = platform in ("pinterest", "instagram")
         quick_row = QHBoxLayout()
         quick_row.setSpacing(8)
         quick_primary = self._make_button(
@@ -375,12 +394,22 @@ class MainWindow(QMainWindow):
         )
         secondary_slot = (
             (lambda _=False, p=platform: self._download_best_image(p))
-            if platform == "pinterest"
+            if is_social
             else (lambda _=False, p=platform: self.download_audio_preset(p, "best_audio_original"))
         )
         quick_secondary = self._make_button(cfg["quick_secondary"], secondary_slot, "secondaryBtn", False)
         quick_row.addWidget(quick_primary)
         quick_row.addWidget(quick_secondary)
+
+        quick_carousel = None
+        if is_social:
+            quick_carousel = self._make_button(
+                cfg["quick_carousel"],
+                lambda _=False, p=platform: self._download_carousel(p),
+                "secondaryBtn",
+                False,
+            )
+            quick_row.addWidget(quick_carousel)
 
         meta_right.addWidget(meta_hdr)
         meta_right.addWidget(title_lbl)
@@ -417,13 +446,46 @@ class MainWindow(QMainWindow):
 
         video_headers = (
             ["Quality / Media", "Details", "Format / Codec", "Est. Size", "Action"]
-            if platform == "pinterest"
+            if is_social
             else ["Quality", "Framerate", "Codec", "Est. Total Size", "Action"]
         )
         video_table = self._create_table(video_headers, [S, R, S, R, F], 44, 175)
         tv_lay.addLayout(ctrl_row)
         tv_lay.addWidget(video_table)
         tabs.addTab(tab_video, cfg["video_tab"])
+
+        carousel_table = None
+        carousel_summary_lbl = None
+        download_all_btn = None
+        carousel_tab_idx = None
+        if is_social:
+            tab_carousel = QWidget()
+            tab_carousel.setObjectName("transparentBox")
+            tc_lay = QVBoxLayout(tab_carousel)
+            tc_lay.setContentsMargins(14, 14, 14, 14)
+            tc_lay.setSpacing(10)
+
+            c_top = QHBoxLayout()
+            carousel_summary_lbl = QLabel("No carousel slides loaded. Inspect a carousel URL to view all slides.")
+            carousel_summary_lbl.setStyleSheet("color: #a9bcd0; font-size: 12px; font-weight: 600;")
+            download_all_btn = self._make_button(
+                "Download All Slides",
+                lambda _=False, p=platform: self._download_carousel(p),
+                "accentBtn",
+                False,
+            )
+            c_top.addWidget(carousel_summary_lbl, stretch=1)
+            c_top.addWidget(download_all_btn)
+
+            carousel_table = self._create_table(
+                ["Slide", "Type", "Quality / Dimensions", "Format / Size", "Action"],
+                [R, R, S, R, F],
+                44,
+                175,
+            )
+            tc_lay.addLayout(c_top)
+            tc_lay.addWidget(carousel_table)
+            carousel_tab_idx = tabs.addTab(tab_carousel, cfg["carousel_tab"])
 
         tab_audio = QWidget()
         tab_audio.setObjectName("transparentBox")
@@ -442,6 +504,12 @@ class MainWindow(QMainWindow):
             "sub_lbl": sub_lbl,
             "quick_primary": quick_primary,
             "quick_secondary": quick_secondary,
+            "quick_carousel": quick_carousel,
+            "tabs": tabs,
+            "carousel_tab_idx": carousel_tab_idx,
+            "carousel_summary_lbl": carousel_summary_lbl,
+            "download_all_btn": download_all_btn,
+            "carousel_table": carousel_table,
             "container_combo": container_combo,
             "video_table": video_table,
             "audio_table": audio_table,
@@ -503,11 +571,15 @@ class MainWindow(QMainWindow):
 
         self.dir_input = QLineEdit(self.download_dir)
         self.dir_input.editingFinished.connect(self._on_download_dir_edited)
-        self._add_setting_row(ts_lay, "Download Folder:", self.dir_input, self._make_button("Browse...", self.browse_folder, "secondaryBtn"))
+        self._add_setting_row(
+            ts_lay, "Download Folder:", self.dir_input,
+            self._make_button("Browse...", self.browse_folder, "secondaryBtn"),
+            self._make_button("Reset", self.reset_download_folder, "secondaryBtn"),
+        )
 
         default_cookie = core_downloader.DEFAULT_COOKIE_FILE if os.path.exists(core_downloader.DEFAULT_COOKIE_FILE) else ""
         self.cookie_input = QLineEdit(default_cookie)
-        self.cookie_input.setPlaceholderText("Select cookies.txt if YouTube or Pinterest requires authentication")
+        self.cookie_input.setPlaceholderText("Select cookies.txt if YouTube, Pinterest, or Instagram requires authentication")
         self.cookie_input.textChanged.connect(self.refresh_status_pills)
         self._add_setting_row(
             ts_lay, "Cookies File (Optional):", self.cookie_input,
@@ -531,7 +603,7 @@ class MainWindow(QMainWindow):
         ts_lay.addWidget(self.embed_thumb_cb)
         ts_lay.addWidget(self.embed_sub_cb)
 
-        note = QLabel("These settings apply to both YouTube and Pinterest downloads.")
+        note = QLabel("These settings apply to YouTube, Pinterest, and Instagram downloads.")
         note.setStyleSheet("color: #a9bcd0; font-size: 12px; background: transparent;")
         ts_lay.addWidget(note)
         ts_lay.addStretch()
@@ -571,7 +643,7 @@ class MainWindow(QMainWindow):
         title_row.addWidget(title_lbl)
         title_row.addStretch()
 
-        sub_lbl = QLabel("Bit-for-bit lossless muxing  •  YouTube & Pinterest  •  Multi-file queue & pause/resume")
+        sub_lbl = QLabel("Bit-for-bit lossless muxing  •  YouTube, Pinterest & Instagram  •  Multi-file queue & pause/resume")
         sub_lbl.setStyleSheet("font-size: 12px; color: #a9bcd0;")
         header_left.addLayout(title_row)
         header_left.addWidget(sub_lbl)
@@ -601,6 +673,11 @@ class MainWindow(QMainWindow):
         self.pin_tab_btn.setCheckable(True)
         self.pin_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
+        self.ig_tab_btn = QPushButton("Instagram")
+        self.ig_tab_btn.setObjectName("instagramTab")
+        self.ig_tab_btn.setCheckable(True)
+        self.ig_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
         self.queue_tab_wrap = BadgedTabButton("Download Queue", "sectionTab")
         self.queue_tab_btn = self.queue_tab_wrap.button
 
@@ -609,12 +686,13 @@ class MainWindow(QMainWindow):
         self.settings_tab_btn.setCheckable(True)
         self.settings_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        for idx, btn in enumerate((self.yt_tab_btn, self.pin_tab_btn, self.queue_tab_btn, self.settings_tab_btn)):
+        for idx, btn in enumerate((self.yt_tab_btn, self.pin_tab_btn, self.ig_tab_btn, self.queue_tab_btn, self.settings_tab_btn)):
             self.section_group.addButton(btn, idx)
             btn.clicked.connect(lambda _=False, i=idx: self._switch_section(i))
 
         switcher_row.addWidget(self.yt_tab_btn, alignment=Qt.AlignmentFlag.AlignBottom)
         switcher_row.addWidget(self.pin_tab_btn, alignment=Qt.AlignmentFlag.AlignBottom)
+        switcher_row.addWidget(self.ig_tab_btn, alignment=Qt.AlignmentFlag.AlignBottom)
         switcher_row.addStretch()
         switcher_row.addWidget(self.queue_tab_wrap, alignment=Qt.AlignmentFlag.AlignBottom)
         switcher_row.addWidget(self.settings_tab_btn, alignment=Qt.AlignmentFlag.AlignBottom)
@@ -624,6 +702,7 @@ class MainWindow(QMainWindow):
         self.section_stack = QStackedWidget()
         self.section_stack.addWidget(self._build_platform_section("youtube"))
         self.section_stack.addWidget(self._build_platform_section("pinterest"))
+        self.section_stack.addWidget(self._build_platform_section("instagram"))
         self.section_stack.addWidget(self._build_queue_section())
         self.section_stack.addWidget(self._build_settings_section())
         root.addWidget(self.section_stack, stretch=1)
@@ -632,7 +711,7 @@ class MainWindow(QMainWindow):
         status_bar, sb_lay = self._make_card(10)
         sb_row = QHBoxLayout()
         sb_row.setSpacing(10)
-        self.status_lbl = QLabel("Ready. Paste a YouTube or Pinterest link to begin.")
+        self.status_lbl = QLabel("Ready. Paste a YouTube, Pinterest, or Instagram link to begin.")
         self.status_lbl.setStyleSheet("color: #58a4b0; font-weight: 600; background: transparent;")
         sb_row.addWidget(self.status_lbl, stretch=1)
         sb_row.addWidget(self._make_button("Open Folder", self.open_download_folder, "secondaryBtn"))
@@ -692,10 +771,14 @@ class MainWindow(QMainWindow):
     def browse_folder(self):
         start_dir = self._active_download_dir()
         if not os.path.isdir(start_dir):
-            start_dir = core_downloader.APP_DIR
+            start_dir = core_downloader.DEFAULT_DOWNLOAD_DIR if os.path.isdir(core_downloader.DEFAULT_DOWNLOAD_DIR) else core_downloader.APP_DIR
         if folder := QFileDialog.getExistingDirectory(self, "Select Download Folder", start_dir):
             self._save_download_dir(folder)
             self.dir_input.setText(self.download_dir)
+
+    def reset_download_folder(self):
+        self._save_download_dir(core_downloader.DEFAULT_DOWNLOAD_DIR)
+        self.dir_input.setText(self.download_dir)
 
     def browse_cookies(self):
         if file := QFileDialog.getOpenFileName(self, "Select cookies.txt", "", "Text Files (*.txt);;All Files (*)")[0]:
@@ -728,10 +811,11 @@ class MainWindow(QMainWindow):
         sec["inspect_btn"].setText(cfg["inspect_text"])
         self.platform_info[platform] = info
 
+        is_social = platform in ("pinterest", "instagram")
         sec["title_lbl"].setText(info.get("title", "Untitled"))
         stat_text = (
             f"{info.get('channel')}  •  {info.get('formatted_duration')}"
-            if platform == "pinterest" and info.get("view_count") == "Unknown"
+            if is_social and info.get("view_count") == "Unknown"
             else f"{info.get('channel')}  •  {info.get('formatted_duration')}  •  {info.get('view_count')}"
         )
         sec["sub_lbl"].setText(stat_text)
@@ -746,14 +830,23 @@ class MainWindow(QMainWindow):
             sec["thumb_lbl"].setText("Preview N/A")
 
         streams = info.get("video_streams", [])
-        images = info.get("image_streams", []) if platform == "pinterest" else []
+        images = info.get("image_streams", []) if is_social else []
+        carousel = info.get("carousel_items", []) if is_social else []
         sec["quick_primary"].setEnabled(bool(streams))
-        sec["quick_secondary"].setEnabled(bool(images) if platform == "pinterest" else True)
+        sec["quick_secondary"].setEnabled(bool(images) if is_social else True)
 
-        if platform == "pinterest":
-            self.status_lbl.setText(
-                f"Loaded Pinterest pin ({len(streams)} video stream(s), {len(images)} image option(s))."
-            )
+        if is_social:
+            if sec["quick_carousel"]:
+                sec["quick_carousel"].setEnabled(bool(carousel))
+                sec["quick_carousel"].setText(
+                    f"Download Carousel ({len(carousel)})" if carousel else cfg["quick_carousel"]
+                )
+            self._populate_carousel_tab(platform, carousel)
+
+            parts = [f"{len(streams)} video stream(s)", f"{len(images)} image option(s)"]
+            if carousel:
+                parts.append(f"{len(carousel)} carousel slide(s)")
+            self.status_lbl.setText(f"Loaded {cfg['label']} media ({', '.join(parts)}).")
         else:
             self.status_lbl.setText(f"Loaded {len(streams)} video qualities. Click any format to add to queue.")
 
@@ -790,11 +883,11 @@ class MainWindow(QMainWindow):
 
         for idx, img in enumerate(images):
             row = len(streams) + idx
-            q_item = QTableWidgetItem(img.get("quality_label", "Pin Image"))
+            q_item = QTableWidgetItem(img.get("quality_label", "Image"))
             font = q_item.font()
             font.setBold(True)
             q_item.setFont(font)
-            q_item.setForeground(QColor("#f08a94"))
+            q_item.setForeground(QColor("#e293f2" if platform == "instagram" else "#f08a94"))
 
             vtable.setItem(row, 0, q_item)
             vtable.setItem(row, 1, QTableWidgetItem(img.get("dimensions", "Image")))
@@ -809,7 +902,7 @@ class MainWindow(QMainWindow):
             )
 
         atable = sec["audio_table"]
-        if platform == "pinterest" and not streams:
+        if is_social and not streams:
             atable.setRowCount(0)
         else:
             presets = info.get("audio_presets", [])
@@ -887,21 +980,129 @@ class MainWindow(QMainWindow):
         if images:
             self._download_image(platform, images[0])
 
-    def _download_image(self, platform: str, img: dict):
+    def _populate_carousel_tab(self, platform: str, carousel: list[dict]):
+        sec = self.sections[platform]
+        cfg = PLATFORM_CONFIGS[platform]
+        ctable = sec.get("carousel_table")
+        if ctable is None:
+            return
+
+        tab_idx = sec.get("carousel_tab_idx")
+        tabs = sec.get("tabs")
+        if tabs is not None and tab_idx is not None:
+            tabs.setTabText(
+                tab_idx,
+                f"{cfg['carousel_tab']} ({len(carousel)})" if carousel else cfg["carousel_tab"],
+            )
+            tabs.setCurrentIndex(tab_idx if carousel else 0)
+
+        sec["download_all_btn"].setEnabled(bool(carousel))
+        if not carousel:
+            sec["carousel_summary_lbl"].setText("No carousel slides found for this URL.")
+            ctable.setRowCount(0)
+            return
+
+        n_img = sum(1 for item in carousel if item.get("media_type") == "image")
+        n_vid = sum(1 for item in carousel if item.get("media_type") == "video")
+        sec["carousel_summary_lbl"].setText(
+            f"{len(carousel)} carousel slide(s) found ({n_vid} video, {n_img} image)."
+        )
+        ctable.setRowCount(len(carousel))
+        for row, slide in enumerate(carousel):
+            idx = slide.get("slide_index", row + 1)
+            mtype = slide.get("media_type", "image")
+            slide_item = QTableWidgetItem(f"Slide {idx}")
+            font = slide_item.font()
+            font.setBold(True)
+            slide_item.setFont(font)
+
+            type_item = QTableWidgetItem("Video" if mtype == "video" else "Image")
+            type_item.setForeground(QColor("#58a4b0" if mtype == "video" else "#f08a94"))
+
+            fmt_size = f"{slide.get('format_label', 'MEDIA')}  •  {slide.get('formatted_size', '')}"
+            ctable.setItem(row, 0, slide_item)
+            ctable.setItem(row, 1, type_item)
+            ctable.setItem(row, 2, QTableWidgetItem(f"{slide.get('quality_label', '')}  ({slide.get('details', '')})"))
+            ctable.setItem(row, 3, QTableWidgetItem(fmt_size))
+            ctable.setCellWidget(
+                row, 4,
+                self._make_table_button(
+                    "Download Slide",
+                    lambda _=False, p=platform, sl=slide: self._download_carousel_slide(p, sl),
+                ),
+            )
+
+    def _download_image(self, platform: str, img: dict, slide_index: int | None = None, item_id: str = ""):
         info = self.platform_info.get(platform)
         if not info or not img.get("url"):
             return
         tag = PLATFORM_CONFIGS[platform]["label"]
-        raw_title = info.get("title") or "Pinterest Pin"
-        label = img.get("quality_label") or "Image"
-        self.enqueue_download(platform, {
+        raw_title = info.get("title") or f"{tag} Media"
+        label = f"Slide {slide_index}" if slide_index else (img.get("quality_label") or "Image")
+        opts = {
             "mode": "image",
             "image_url": img["url"],
             "image_ext": img.get("ext", "jpg"),
             "raw_title": raw_title,
-            "item_id": info.get("pin_id") or "",
+            "item_id": item_id or info.get("pin_id") or "",
             "download_dir": self._active_download_dir(),
-        }, f"{raw_title} [{tag} • {label}]")
+        }
+        if slide_index:
+            opts["slide_index"] = slide_index
+        if platform == "instagram":
+            opts["http_headers"] = {"Referer": "https://www.instagram.com/"}
+        self.enqueue_download(platform, opts, f"{raw_title} [{tag} • {label}]")
+
+    def _download_carousel_slide(self, platform: str, slide: dict):
+        info = self.platform_info.get(platform)
+        if not info:
+            return
+        slide_idx = slide.get("slide_index", 1)
+        if slide.get("media_type") == "image":
+            images = slide.get("image_streams") or []
+            if images:
+                self._download_image(platform, images[0], slide_index=slide_idx, item_id=slide.get("item_id") or "")
+            return
+
+        tag = PLATFORM_CONFIGS[platform]["label"]
+        raw_title = slide.get("title") or info.get("title") or f"{tag} Carousel"
+        q_lbl = slide.get("quality_label") or "Video"
+        opts = {
+            "mode": "video",
+            "format_id": slide.get("format_id"),
+            "is_video_only": slide.get("is_video_only", False),
+            "container": self._selected_container(platform),
+            "download_dir": self._active_download_dir(),
+            "embed_thumbnail": self.embed_thumb_cb.isChecked(),
+            "embed_subtitles": self.embed_sub_cb.isChecked(),
+            "expected_size": slide.get("expected_size", 0),
+            "raw_title": raw_title,
+            "item_id": slide.get("item_id") or info.get("pin_id") or "",
+            "slide_index": slide_idx,
+        }
+        if slide.get("direct_video_url"):
+            opts["direct_video_url"] = slide["direct_video_url"]
+        else:
+            opts["playlist_index"] = slide_idx
+        if slide.get("http_headers"):
+            opts["http_headers"] = slide["http_headers"]
+        self.enqueue_download(
+            platform,
+            opts,
+            f"{raw_title} [{tag} • Slide {slide_idx} • {q_lbl}]",
+            override_url=slide.get("webpage_url") or info.get("webpage_url"),
+        )
+
+    def _download_carousel(self, platform: str):
+        info = self.platform_info.get(platform)
+        if not info:
+            return
+        carousel = info.get("carousel_items") or []
+        if not carousel:
+            return
+        for slide in carousel:
+            self._download_carousel_slide(platform, slide)
+        self.status_lbl.setText(f"Queued {len(carousel)} carousel slide(s) for download.")
 
     def download_audio_preset(self, platform: str, preset_id: str):
         info = self.platform_info.get(platform)
@@ -918,9 +1119,9 @@ class MainWindow(QMainWindow):
             "expected_size": info.get("best_audio_size", 0),
         }, title)
 
-    def enqueue_download(self, platform: str, options: dict, display_title: str):
+    def enqueue_download(self, platform: str, options: dict, display_title: str, override_url: str = None):
         info = self.platform_info.get(platform) or {}
-        url = info.get("webpage_url") or self.sections[platform]["url_input"].text().strip()
+        url = override_url or info.get("webpage_url") or self.sections[platform]["url_input"].text().strip()
         options["cookiefile"] = self.cookie_input.text().strip() or None
         options["browser"] = self._selected_browser()
 
@@ -1133,7 +1334,7 @@ class MainWindow(QMainWindow):
         if not self.tasks:
             self.queue_tab_wrap.set_count(0)
             self.queue_summary_lbl.setText("No active or queued downloads.")
-            self.status_lbl.setText("Ready. Paste a YouTube or Pinterest link to begin.")
+            self.status_lbl.setText("Ready. Paste a YouTube, Pinterest, or Instagram link to begin.")
             return
         active = sum(1 for t in self.tasks.values() if t.status in ("downloading", "merging"))
         queued = sum(1 for t in self.tasks.values() if t.status == "queued")

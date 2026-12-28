@@ -5,6 +5,7 @@ import re
 import ssl
 import sys
 import glob
+import json
 import shutil
 import subprocess
 import http.client
@@ -18,7 +19,42 @@ APP_DIR = (
     if getattr(sys, "frozen", False)
     else os.path.dirname(os.path.abspath(__file__))
 )
-DEFAULT_DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")
+def _get_default_download_dir() -> str:
+    """Resolve the user's system Downloads folder (with Windows Known Folder support)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", wintypes.BYTE * 8),
+                ]
+
+            fid = _GUID(
+                0x374DE290, 0x123F, 0x4565,
+                (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B),
+            )
+            ctypes.windll.ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            path_ptr = ctypes.c_void_p()
+            hr = ctypes.windll.shell32.SHGetKnownFolderPath(
+                ctypes.byref(fid), 0, None, ctypes.byref(path_ptr)
+            )
+            try:
+                if hr == 0 and path_ptr.value:
+                    return os.path.normpath(ctypes.wstring_at(path_ptr.value))
+            finally:
+                if path_ptr.value:
+                    ctypes.windll.ole32.CoTaskMemFree(path_ptr)
+        except Exception:
+            pass
+    return os.path.normpath(os.path.join(os.path.expanduser("~"), "Downloads"))
+
+
+DEFAULT_DOWNLOAD_DIR = _get_default_download_dir()
 DEFAULT_COOKIE_FILE = os.path.join(APP_DIR, "cookies.txt")
 
 _PRESET_DEFS = (
@@ -135,9 +171,12 @@ _IPV4_OPENER = urllib.request.build_opener(
 )
 
 
-def open_url(url: str, timeout: int = 10):
+def open_url(url: str, timeout: int = 10, headers: Optional[Dict[str, str]] = None):
     """Open URL preferring IPv4 to avoid Windows IPv6 socket stalls."""
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    req_headers = {"User-Agent": "Mozilla/5.0"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
     return _IPV4_OPENER.open(req, timeout=timeout)
 
 
@@ -153,6 +192,30 @@ def resolve_pinterest_url(url: str) -> str:
                     return final_url
                 body = resp.read(65536).decode("utf-8", errors="ignore")
                 m = re.search(r'https?://(?:[^/"\']+\.)?pinterest\.[^/"\']+/pin/[^"\'\s<>]+', body)
+                if m:
+                    return m.group(0)
+                return final_url
+    except Exception:
+        pass
+    return url
+
+
+def resolve_instagram_url(url: str) -> str:
+    """Expand Instagram share links (/share/...) and instagr.am short links to canonical post/reel URLs."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.netloc or "").lower()
+        path = (parsed.path or "").lower()
+        if host in ("instagr.am", "www.instagr.am") or ("instagram.com" in host and "/share/" in path):
+            with open_url(url, timeout=8) as resp:
+                final_url = resp.geturl() or url
+                if re.search(r"instagram\.com/(?:[^/]+/)?(?:p|tv|reels?)/", final_url, re.I):
+                    return final_url
+                body = resp.read(65536).decode("utf-8", errors="ignore")
+                m = re.search(
+                    r'https?://(?:www\.)?instagram\.com/(?:[^/"\']+/)?(?:p|tv|reels?)/[A-Za-z0-9_-]+/?',
+                    body,
+                )
                 if m:
                     return m.group(0)
                 return final_url
@@ -185,6 +248,19 @@ def format_yt_error(err: Exception) -> str:
         return "Chrome locks its cookies while running. Close all Chrome windows or use a cookies.txt file."
     if "Sign in to confirm your age" in msg:
         return "Age-restricted video: provide cookies.txt from a verified account."
+    ig_auth_markers = (
+        "empty media response",
+        "redirected to the login page",
+        "You need to log in",
+        "Restricted Video",
+        "rate-limit for accessing posts anonymously",
+    )
+    if any(m.lower() in msg.lower() for m in ig_auth_markers):
+        return (
+            f"{msg}\n\n"
+            "Tip: Instagram may require login for this post or carousel. "
+            "Provide cookies.txt or select Browser Cookies in Settings."
+        )
     return msg
 
 
@@ -270,36 +346,8 @@ def _extract_image_streams(info: Dict[str, Any]) -> List[Dict[str, Any]]:
     return items
 
 
-def fetch_video_info(
-    url: str,
-    cookiefile: Optional[str] = None,
-    browser: Optional[str] = None,
-    platform: str = "youtube",
-) -> Dict[str, Any]:
-    """Extract metadata and available video/audio/image options for YouTube or Pinterest."""
-    target_url = resolve_pinterest_url(url) if platform == "pinterest" else url
-    opts = get_base_ydl_opts(cookiefile=cookiefile, browser=browser)
-    opts["extract_flat"] = False
-    opts["check_formats"] = False
-    opts["socket_timeout"] = 12
-    opts["retries"] = 2
-    opts["extractor_retries"] = 2
-    if platform == "pinterest":
-        opts["ignore_no_formats_error"] = True
-
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(target_url, download=False)
-            if not info:
-                raise ValueError("Could not retrieve media information.")
-            if info.get("_type") == "playlist":
-                entries = list(info.get("entries") or [])
-                if not entries:
-                    raise ValueError("The provided link contains no media items.")
-                info = entries[0]
-    except Exception as e:
-        raise ValueError(format_yt_error(e))
-
+def _extract_video_streams(info: Dict[str, Any], platform: str) -> tuple[List[Dict[str, Any]], int]:
+    """Extract sorted video stream dicts and best audio byte estimate from a yt-dlp info dict."""
     duration = info.get("duration") or 0
     formats = info.get("formats") or []
 
@@ -333,7 +381,7 @@ def fetch_video_info(
             m = re.search(r"(\d{3,4})[pP]", fmt_id or str(f.get("resolution") or ""))
             if m:
                 height = int(m.group(1))
-            elif platform == "pinterest" and ext in ("mp4", "mov", "webm", "mkv", "m3u8"):
+            elif platform in ("pinterest", "instagram") and ext in ("mp4", "mov", "webm", "mkv", "m3u8"):
                 height = 0
             else:
                 continue
@@ -359,6 +407,8 @@ def fetch_video_info(
             "height": height or 0,
             "width": width or 0,
             "fps": fps,
+            "ext": ext,
+            "url": f.get("url") or "",
             "quality_label": label,
             "vcodec": codec_display,
             "is_video_only": is_video_only,
@@ -375,22 +425,374 @@ def fetch_video_info(
         key=lambda x: (x.get("height") or 0, x.get("fps") or 0, x.get("tbr") or 0),
         reverse=True,
     )
+    return streams, best_audio_size
+
+
+def _pick_pinterest_image(images_dict: Any) -> Optional[Dict[str, Any]]:
+    """Select the highest-resolution image entry from a Pinterest images dictionary."""
+    if not isinstance(images_dict, dict):
+        return None
+    best: Optional[Dict[str, Any]] = None
+    best_score = (-1, -1)
+    for key, item in images_dict.items():
+        if not isinstance(item, dict) or not item.get("url"):
+            continue
+        w, h = int(item.get("width") or 0), int(item.get("height") or 0)
+        score = (1 if key == "orig" else 0, w * h)
+        if score > best_score:
+            best_score = score
+            img_url = item["url"]
+            ext = os.path.splitext(urllib.parse.urlparse(img_url).path)[1].lstrip(".").lower()
+            if ext not in ("jpg", "jpeg", "png", "webp", "gif"):
+                ext = "jpg"
+            dims = f"{w}×{h}" if (w and h) else "Auto"
+            best = {
+                "url": img_url,
+                "width": w,
+                "height": h,
+                "ext": ext,
+                "dimensions": dims,
+                "quality_label": f"Original ({dims})" if (w and h) else "Original Image",
+            }
+    return best
+
+
+def _extract_pinterest_video_list(video_list: Any) -> List[Dict[str, Any]]:
+    """Normalize a Pinterest video_list dict into sorted stream entries."""
+    if not isinstance(video_list, dict):
+        return []
+    streams: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for fid, fdict in video_list.items():
+        if not isinstance(fdict, dict):
+            continue
+        v_url = fdict.get("url")
+        if not v_url or v_url in seen:
+            continue
+        seen.add(v_url)
+        w, h = int(fdict.get("width") or 0), int(fdict.get("height") or 0)
+        dur = (fdict.get("duration") or 0) / 1000.0 if fdict.get("duration") else 0
+        ext = os.path.splitext(urllib.parse.urlparse(v_url).path)[1].lstrip(".").lower() or "mp4"
+        is_hls = "hls" in str(fid).lower() or ext == "m3u8"
+        streams.append({
+            "format_id": str(fid),
+            "height": h,
+            "width": w,
+            "fps": 30,
+            "ext": "mp4" if is_hls else ext,
+            "url": v_url,
+            "duration": dur,
+            "quality_label": f"{h}p" if h else str(fid),
+            "vcodec": "HLS" if is_hls else ext.upper(),
+            "is_video_only": False,
+            "total_estimated_size": 0,
+            "formatted_size": "Stream",
+            "tbr": 1 if not is_hls else 0,
+        })
+    streams.sort(key=lambda x: (x.get("height") or 0, x.get("tbr") or 0), reverse=True)
+    return streams
+
+
+def _parse_pinterest_carousel_data(pin_data: Dict[str, Any], pin_id: str, title: str) -> List[Dict[str, Any]]:
+    """Extract carousel slides from Pinterest PinResource data (carousel_data or story_pin_data)."""
+    if not isinstance(pin_data, dict):
+        return []
+
+    slides: List[Dict[str, Any]] = []
+    webpage_url = f"https://www.pinterest.com/pin/{pin_id}/" if pin_id else ""
+
+    def _add_slide(
+        v_streams: List[Dict[str, Any]],
+        img: Optional[Dict[str, Any]],
+        slide_title: str = "",
+        slide_id: str = "",
+    ):
+        idx = len(slides) + 1
+        if v_streams:
+            best_v = v_streams[0]
+            dur = best_v.get("duration") or 0
+            details = f"{best_v.get('fps', 30)} fps"
+            if dur:
+                details += f" • {format_duration(int(round(dur)))}"
+            slides.append({
+                "slide_index": idx,
+                "media_type": "video",
+                "title": slide_title or title,
+                "item_id": slide_id or pin_id,
+                "quality_label": best_v.get("quality_label") or "Video",
+                "details": details,
+                "format_label": (best_v.get("ext") or "mp4").upper(),
+                "formatted_size": best_v.get("formatted_size") or "Stream",
+                "expected_size": best_v.get("total_estimated_size") or 0,
+                "thumbnail": img["url"] if img else None,
+                "video_streams": v_streams,
+                "image_streams": [img] if img else [],
+                "direct_video_url": best_v.get("url") or "",
+                "is_video_only": False,
+                "format_id": best_v.get("format_id"),
+                "http_headers": None,
+                "webpage_url": webpage_url,
+            })
+        elif img:
+            slides.append({
+                "slide_index": idx,
+                "media_type": "image",
+                "title": slide_title or title,
+                "item_id": slide_id or pin_id,
+                "quality_label": img.get("quality_label") or "Image",
+                "details": img.get("dimensions") or "Auto",
+                "format_label": (img.get("ext") or "jpg").upper(),
+                "formatted_size": "Direct Image",
+                "expected_size": 0,
+                "thumbnail": img["url"],
+                "video_streams": [],
+                "image_streams": [img],
+                "direct_video_url": "",
+                "is_video_only": False,
+                "format_id": None,
+                "http_headers": None,
+                "webpage_url": webpage_url,
+            })
+
+    carousel_slots = (pin_data.get("carousel_data") or {}).get("carousel_slots") or []
+    for slot in carousel_slots:
+        if not isinstance(slot, dict):
+            continue
+        v_streams = _extract_pinterest_video_list((slot.get("videos") or {}).get("video_list"))
+        img = _pick_pinterest_image(slot.get("images"))
+        slot_title = (slot.get("title") or "").strip()
+        slot_id = str(slot.get("id") or "")
+        _add_slide(v_streams, img, slot_title, slot_id)
+
+    if len(slides) < 2:
+        slides.clear()
+        pages = (pin_data.get("story_pin_data") or {}).get("pages") or []
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            page_img = _pick_pinterest_image((page.get("image") or {}).get("images"))
+            page_videos: List[Dict[str, Any]] = []
+            page_images: List[Dict[str, Any]] = []
+            for block in (page.get("blocks") or []):
+                if not isinstance(block, dict):
+                    continue
+                v_list = (block.get("video") or {}).get("video_list")
+                if v_list:
+                    page_videos.extend(_extract_pinterest_video_list(v_list))
+                blk_img = _pick_pinterest_image(
+                    (block.get("image") or {}).get("images") or block.get("images")
+                )
+                if blk_img:
+                    page_images.append(blk_img)
+
+            if page_videos:
+                _add_slide(page_videos, page_images[0] if page_images else page_img)
+            elif page_images:
+                seen_urls: set[str] = set()
+                for b_img in page_images:
+                    if b_img["url"] not in seen_urls:
+                        seen_urls.add(b_img["url"])
+                        _add_slide([], b_img)
+            elif page_img:
+                _add_slide([], page_img)
+
+    return slides if len(slides) >= 2 else []
+
+
+def _fetch_pinterest_carousel_items(pin_id: str, title: str) -> List[Dict[str, Any]]:
+    """Fetch PinResource JSON for a Pinterest pin and extract multi-slide carousel items."""
+    if not pin_id:
+        return []
+    try:
+        query_data = urllib.parse.quote(
+            json.dumps({"options": {"field_set_key": "unauth_react_main_pin", "id": str(pin_id)}}, separators=(",", ":"))
+        )
+        api_url = f"https://www.pinterest.com/resource/PinResource/get/?data={query_data}"
+        with open_url(api_url, timeout=10, headers={"X-Pinterest-PWS-Handler": "www/[username].js"}) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        pin_data = (payload.get("resource_response") or {}).get("data") or {}
+        return _parse_pinterest_carousel_data(pin_data, str(pin_id), title)
+    except Exception:
+        return []
+
+
+def _build_carousel_items_from_entries(
+    entries: List[Dict[str, Any]],
+    platform: str,
+    parent_title: str,
+    parent_id: str,
+    webpage_url: str,
+) -> List[Dict[str, Any]]:
+    """Build normalized carousel slide metadata from yt-dlp playlist entries."""
+    slides: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            continue
+        streams, _ = _extract_video_streams(entry, platform)
+        images = _extract_image_streams(entry)
+        entry_title = entry.get("title") or parent_title
+        entry_id = entry.get("id") or parent_id
+        entry_headers = entry.get("http_headers") or (
+            {"Referer": "https://www.instagram.com/"} if platform == "instagram" else None
+        )
+        if streams:
+            best = streams[0]
+            best_url = best.get("url") or ""
+            is_direct = bool(best_url) and not best.get("is_video_only") and ".mpd" not in best_url.lower()
+            dur = entry.get("duration") or 0
+            details = f"{best.get('fps', 30)} fps"
+            if dur:
+                details += f" • {format_duration(int(round(dur)))}"
+            slides.append({
+                "slide_index": idx,
+                "media_type": "video",
+                "title": entry_title,
+                "item_id": entry_id,
+                "quality_label": best.get("quality_label") or "Video",
+                "details": details,
+                "format_label": (best.get("ext") or "mp4").upper(),
+                "formatted_size": best.get("formatted_size") or "Unknown size",
+                "expected_size": best.get("total_estimated_size") or 0,
+                "thumbnail": entry.get("thumbnail") or (images[0]["url"] if images else None),
+                "video_streams": streams,
+                "image_streams": images,
+                "direct_video_url": best_url if is_direct else "",
+                "is_video_only": bool(best.get("is_video_only")),
+                "format_id": best.get("format_id"),
+                "http_headers": entry_headers,
+                "webpage_url": entry.get("webpage_url") or webpage_url,
+            })
+        elif images:
+            best_img = images[0]
+            slides.append({
+                "slide_index": idx,
+                "media_type": "image",
+                "title": entry_title,
+                "item_id": entry_id,
+                "quality_label": best_img.get("quality_label") or "Image",
+                "details": best_img.get("dimensions") or "Auto",
+                "format_label": (best_img.get("ext") or "jpg").upper(),
+                "formatted_size": "Direct Image",
+                "expected_size": 0,
+                "thumbnail": best_img["url"],
+                "video_streams": [],
+                "image_streams": images,
+                "direct_video_url": "",
+                "is_video_only": False,
+                "format_id": None,
+                "http_headers": entry_headers,
+                "webpage_url": entry.get("webpage_url") or webpage_url,
+            })
+    return slides
+
+
+def fetch_video_info(
+    url: str,
+    cookiefile: Optional[str] = None,
+    browser: Optional[str] = None,
+    platform: str = "youtube",
+) -> Dict[str, Any]:
+    """Extract metadata and available video/audio/image/carousel options for YouTube, Pinterest, or Instagram."""
+    if platform == "pinterest":
+        target_url = resolve_pinterest_url(url)
+    elif platform == "instagram":
+        target_url = resolve_instagram_url(url)
+    else:
+        target_url = url
+
+    opts = get_base_ydl_opts(cookiefile=cookiefile, browser=browser)
+    opts["extract_flat"] = False
+    opts["check_formats"] = False
+    opts["socket_timeout"] = 12
+    opts["retries"] = 2
+    opts["extractor_retries"] = 2
+    if platform in ("pinterest", "instagram"):
+        opts["ignore_no_formats_error"] = True
+
+    playlist_info: Optional[Dict[str, Any]] = None
+    playlist_entries: List[Dict[str, Any]] = []
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target_url, download=False)
+            if not info:
+                raise ValueError("Could not retrieve media information.")
+            if info.get("_type") == "playlist":
+                entries = [e for e in (info.get("entries") or []) if e]
+                if not entries:
+                    raise ValueError("The provided link contains no media items.")
+                playlist_info = info
+                playlist_entries = entries
+                info = entries[0]
+    except Exception as e:
+        raise ValueError(format_yt_error(e))
+
+    streams, best_audio_size = _extract_video_streams(info, platform)
     image_streams = _extract_image_streams(info)
-    views = info.get("view_count")
-    reposts = info.get("repost_count")
+    src_meta = playlist_info or info
+    duration = info.get("duration") or 0
+    item_id = src_meta.get("id") or info.get("id") or ""
+    webpage_url = src_meta.get("webpage_url") or info.get("webpage_url") or target_url
+
+    default_title = (
+        f"Pinterest Pin {item_id}" if platform == "pinterest" and item_id
+        else (f"Instagram Post {item_id}" if platform == "instagram" and item_id else "Untitled")
+    )
+    title = src_meta.get("title") or info.get("title") or default_title
+    default_channel = "Pinterest" if platform == "pinterest" else ("Instagram" if platform == "instagram" else "Unknown")
+    channel = (
+        src_meta.get("uploader") or src_meta.get("channel")
+        or info.get("uploader") or info.get("channel") or default_channel
+    )
+
+    carousel_items: List[Dict[str, Any]] = []
+    if platform in ("instagram", "pinterest") and len(playlist_entries) >= 2:
+        carousel_items = _build_carousel_items_from_entries(
+            playlist_entries, platform, title, item_id, webpage_url
+        )
+    elif platform == "pinterest":
+        carousel_items = _fetch_pinterest_carousel_items(item_id, title)
+
+    if carousel_items:
+        formatted_duration = f"Carousel ({len(carousel_items)} items)"
+    elif duration:
+        formatted_duration = format_duration(duration)
+    elif platform == "pinterest" and not streams:
+        formatted_duration = "Image Pin"
+    elif platform == "instagram" and not streams:
+        formatted_duration = "Photo Post"
+    else:
+        formatted_duration = "Unknown"
+
+    views = src_meta.get("view_count") or info.get("view_count")
+    likes = src_meta.get("like_count") or info.get("like_count")
+    reposts = src_meta.get("repost_count") or info.get("repost_count")
+    if views:
+        view_str = f"{views:,}"
+    elif reposts:
+        view_str = f"{reposts:,} saves"
+    elif likes:
+        view_str = f"{likes:,} likes"
+    else:
+        view_str = "Unknown"
+
+    thumb = src_meta.get("thumbnail") or info.get("thumbnail") or (image_streams[0]["url"] if image_streams else None)
+    if not thumb and carousel_items:
+        thumb = carousel_items[0].get("thumbnail")
+
     return {
         "platform": platform,
-        "pin_id": info.get("id") or "",
-        "title": info.get("title") or (f"Pinterest Pin {info.get('id')}" if platform == "pinterest" and info.get("id") else "Untitled"),
-        "channel": info.get("uploader") or info.get("channel") or ("Pinterest" if platform == "pinterest" else "Unknown"),
-        "formatted_duration": format_duration(duration) if duration else ("Image Pin" if (platform == "pinterest" and not streams) else "Unknown"),
-        "view_count": f"{views:,}" if views else (f"{reposts:,} saves" if reposts else "Unknown"),
-        "thumbnail": info.get("thumbnail") or (image_streams[0]["url"] if image_streams else None),
+        "pin_id": item_id,
+        "title": title,
+        "channel": channel,
+        "formatted_duration": formatted_duration,
+        "view_count": view_str,
+        "thumbnail": thumb,
         "video_streams": streams,
         "image_streams": image_streams,
+        "carousel_items": carousel_items,
         "best_audio_size": best_audio_size,
         "audio_presets": AUDIO_PRESETS,
-        "webpage_url": info.get("webpage_url") or target_url,
+        "webpage_url": webpage_url,
     }
 
 
@@ -457,18 +859,20 @@ def _download_direct_image(
 
     image_url = task.options.get("image_url") or task.url
     ext = (task.options.get("image_ext") or "jpg").lstrip(".").lower()
-    raw_title = task.options.get("raw_title") or task.title or "pinterest_image"
+    raw_title = task.options.get("raw_title") or task.title or "media_image"
     item_id = task.options.get("item_id") or task.task_id
-    safe_name = _sanitize_filename(raw_title, "pinterest_image")
+    slide_index = task.options.get("slide_index")
+    safe_name = _sanitize_filename(raw_title, "media_image")
+    slide_tag = f" - Slide {slide_index}" if slide_index else ""
     suffix = f" [{item_id}]" if item_id else ""
-    filename = f"{safe_name}{suffix}.{ext}"
+    filename = f"{safe_name}{slide_tag}{suffix}.{ext}"
     dest_path = os.path.join(download_dir, filename)
     part_path = f"{dest_path}.part"
 
     task.filename = filename
     task.filepath = dest_path
 
-    with open_url(image_url, timeout=20) as resp:
+    with open_url(image_url, timeout=20, headers=task.options.get("http_headers")) as resp:
         total = int(resp.headers.get("Content-Length") or 0)
         if total > 0:
             task.total_bytes = total
@@ -666,19 +1070,40 @@ def execute_download(
                 progress_callback(task.to_dict())
         return
 
+    direct_video_url = task.options.get("direct_video_url") or ""
+    playlist_index = task.options.get("playlist_index")
+    target_download_url = direct_video_url or task.url
+
     opts = get_base_ydl_opts(task.options.get("cookiefile"), task.options.get("browser"))
-    opts["outtmpl"] = os.path.join(download_dir, "%(title).120s [%(id)s].%(ext)s")
+    if task.options.get("http_headers"):
+        opts["http_headers"] = dict(task.options["http_headers"])
+
+    if direct_video_url:
+        raw_title = task.options.get("raw_title") or task.title or "video"
+        item_id = task.options.get("item_id") or task.task_id
+        slide_index = task.options.get("slide_index")
+        safe_name = _sanitize_filename(raw_title, "video").replace("%", "%%")
+        slide_tag = f" - Slide {slide_index}" if slide_index else ""
+        suffix = f" [{str(item_id).replace('%', '%%')}]" if item_id else ""
+        opts["outtmpl"] = os.path.join(download_dir, f"{safe_name}{slide_tag}{suffix}.%(ext)s")
+    elif playlist_index:
+        opts["playlist_items"] = str(playlist_index)
+        opts["outtmpl"] = os.path.join(download_dir, f"%(title).110s - Slide {int(playlist_index)} [%(id)s].%(ext)s")
+    else:
+        opts["outtmpl"] = os.path.join(download_dir, "%(title).120s [%(id)s].%(ext)s")
 
     container = task.options.get("container", "mp4").lower()
-    format_id = task.options.get("format_id")
-    is_video_only = task.options.get("is_video_only", True)
+    format_id = None if direct_video_url else task.options.get("format_id")
+    is_video_only = False if direct_video_url else task.options.get("is_video_only", True)
     audio_preset = task.options.get("audio_preset", "best_audio_original")
     postprocessors: List[Dict[str, Any]] = []
 
     if mode == "video":
         # MP4 requires AAC (m4a) audio for broad Windows/Apple/TV playback; parenthesize so '+' binds to the group
         audio_sel = "(ba[ext=m4a]/bestaudio[ext=m4a]/bestaudio)" if container == "mp4" else "bestaudio"
-        if format_id:
+        if direct_video_url:
+            opts["format"] = "bestvideo+bestaudio/best"
+        elif format_id:
             opts["format"] = f"{format_id}+{audio_sel}/{format_id}" if is_video_only else format_id
         elif container == "mp4":
             opts["format"] = f"bestvideo[ext=mp4]+{audio_sel}/bestvideo+{audio_sel}/best"
@@ -768,9 +1193,14 @@ def execute_download(
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(task.url, download=False)
+            info = ydl.extract_info(target_download_url, download=False)
             if not info:
                 raise ValueError("Could not extract video metadata.")
+            if info.get("_type") == "playlist":
+                entries = [e for e in (info.get("entries") or []) if e]
+                if not entries:
+                    raise ValueError("Could not extract media item from playlist/carousel.")
+                info = entries[0]
             if task._cancel_requested:
                 raise DownloadCancelled("Download cancelled by user.")
             if task._pause_requested:
